@@ -1628,7 +1628,6 @@ def _run_apple_open_profile(ctx: _OpenContext):
                         if not txt:
                             txt = driver.execute_script("return arguments[0].textContent;", mel).strip()
                         if "OBDORG milestone to proceed" in txt:
-                            ctx.log(f"[WARN] '{txt}' -> closing dialog, retrying Arr uncheck")
                             ctx.click_modal_ok(mel)
                             obdorg_detected = True
                             time.sleep(1.5)
