@@ -1156,7 +1156,6 @@ def _open_calculate_excel_rates(excel_path, sheet_name, chargeable_wt, origin="P
 
 
 def _open_fmt_amt(val):
-    try:def _open_fmt_amt(val):
     from decimal import Decimal, ROUND_HALF_UP
     try:
         if isinstance(val, (int, float)) and not isinstance(val, bool):
@@ -1164,9 +1163,6 @@ def _open_fmt_amt(val):
         else:
             d = Decimal(re.sub(r"[,$\s]", "", str(val).strip()))
         return f"{d.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP):.2f}"
-    except Exception:
-        return "" if val is None else str(val).strip()
-        return f"{float(str(val).replace(',', '').strip()):.2f}"
     except Exception:
         return "" if val is None else str(val).strip()
 
