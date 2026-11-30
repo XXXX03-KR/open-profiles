@@ -293,15 +293,17 @@ def _open_calculate_excel_rates(excel_path, sheet_name, chargeable_wt, origin="P
             out = float(v)
         elif isinstance(v, int) and -2146826288 <= v <= -2146826246:
             reason = f"Excel error code {v}"
+        elif isinstance(v, Decimal):
+            out = float(v.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
         elif isinstance(v, (int, float)):
-            out = float(v)
+            out = float(Decimal(f"{float(v):.15g}").quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
         else:
             s = str(v).strip()
             if s.startswith("#"):
                 reason = f"Excel error {s}"
             else:
                 try:
-                    out = float(re.sub(r"[,$\s]", "", s))
+                    out = float(Decimal(re.sub(r"[,$\s]", "", s)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
                 except Exception:
                     reason = f"non-numeric {s!r}"
         if reason:
@@ -467,18 +469,32 @@ def _open_calculate_excel_rates(excel_path, sheet_name, chargeable_wt, origin="P
                 raise ValueError(f"Invalid cell ref: {ref_str}")
             return int(m.group(2)), column_index_from_string(m.group(1).upper())
 
+        def _dec(v):
+            if v is None:
+                return Decimal("0")
+            if isinstance(v, bool):
+                return Decimal("1") if v else Decimal("0")
+            if isinstance(v, Decimal):
+                return v
+            if isinstance(v, int):
+                return Decimal(v)
+            if isinstance(v, float):
+                return Decimal(f"{v:.15g}")
+            s = re.sub(r"[,$\s]", "", str(v).strip())
+            return Decimal(s) if s else Decimal("0")
+
         def _num(v):
             if v is None:
                 return 0.0
             if isinstance(v, bool):
                 return 1.0 if v else 0.0
-            if isinstance(v, (int, float)):
+            if isinstance(v, (int, float, Decimal)):
                 return float(v)
             s = re.sub(r"[,$\s]", "", str(v).strip())
             return float(s) if s else 0.0
 
         def _is_num(v):
-            if isinstance(v, (int, float)) and not isinstance(v, bool):
+            if isinstance(v, (int, float, Decimal)) and not isinstance(v, bool):
                 return True
             if isinstance(v, str):
                 try:
@@ -489,13 +505,13 @@ def _open_calculate_excel_rates(excel_path, sheet_name, chargeable_wt, origin="P
             return False
 
         def _excel_round(val, digits, mode):
-            d = Decimal(str(float(val)))
-            n = int(digits)
+            d = _dec(val)
+            n = int(_dec(digits))
             if n >= 0:
                 q = Decimal("1") if n == 0 else Decimal("1e-" + str(n))
             else:
                 q = Decimal("1e" + str(-n))
-            return float(d.quantize(q, rounding=mode))
+            return d.quantize(q, rounding=mode)
 
         def _excel_eq(a, b):
             if a is None and b is None:
@@ -686,7 +702,7 @@ def _open_calculate_excel_rates(excel_path, sheet_name, chargeable_wt, origin="P
                 while peek()[0] == "OP" and peek()[1] in ("+", "-"):
                     op = consume()[1]
                     right = parse_mul()
-                    left = (_num(left) + _num(right)) if op == "+" else (_num(left) - _num(right))
+                    left = (_dec(left) + _dec(right)) if op == "+" else (_dec(left) - _dec(right))
                 return left
 
             def parse_mul():
@@ -695,12 +711,12 @@ def _open_calculate_excel_rates(excel_path, sheet_name, chargeable_wt, origin="P
                     op = consume()[1]
                     right = parse_pow()
                     if op == "*":
-                        left = _num(left) * _num(right)
+                        left = _dec(left) * _dec(right)
                     else:
-                        d = _num(right)
-                        if d == 0.0:
+                        d = _dec(right)
+                        if d == 0:
                             raise ZeroDivisionError("#DIV/0!")
-                        left = _num(left) / d
+                        left = _dec(left) / d
                 return left
 
             def parse_pow():
@@ -715,14 +731,14 @@ def _open_calculate_excel_rates(excel_path, sheet_name, chargeable_wt, origin="P
                 if peek()[0] == "OP" and peek()[1] in ("+", "-"):
                     op = consume()[1]
                     val = parse_unary()
-                    return _num(val) if op == "+" else -_num(val)
+                    return _dec(val) if op == "+" else -_dec(val)
                 return parse_postfix()
 
             def parse_postfix():
                 val = parse_primary()
                 while peek()[0] == "OP" and peek()[1] == "%":
                     consume()
-                    val = _num(val) / 100.0
+                    val = _dec(val) / Decimal("100")
                 return val
 
             def _skip_arg():
@@ -763,11 +779,11 @@ def _open_calculate_excel_rates(excel_path, sheet_name, chargeable_wt, origin="P
                     if isinstance(a, tuple) and len(a) == 2 and a[0] == "__GRID__":
                         for r_arr in a[1]:
                             for v in r_arr:
-                                if isinstance(v, (int, float)) and not isinstance(v, bool):
-                                    out.append(float(v))
+                                if isinstance(v, (int, float, Decimal)) and not isinstance(v, bool):
+                                    out.append(_dec(v))
                     else:
                         if a is not None and _is_num(a):
-                            out.append(_num(a))
+                            out.append(_dec(a))
                 return out
 
             def parse_primary():
@@ -895,10 +911,10 @@ def _open_calculate_excel_rates(excel_path, sheet_name, chargeable_wt, origin="P
                         consume()
 
                     if fname == "SUM":
-                        return sum(_flatten_nums(args))
+                        return sum(_flatten_nums(args), Decimal("0"))
                     if fname == "AVERAGE":
                         nums = _flatten_nums(args)
-                        return (sum(nums) / len(nums)) if nums else 0.0
+                        return (sum(nums, Decimal("0")) / Decimal(len(nums))) if nums else Decimal("0")
                     if fname == "MIN":
                         nums = _flatten_nums(args)
                         return min(nums) if nums else 0.0
@@ -922,22 +938,22 @@ def _open_calculate_excel_rates(excel_path, sheet_name, chargeable_wt, origin="P
                     if fname == "ROUNDDOWN":
                         return _excel_round(_num(args[0]), _num(args[1]) if len(args) > 1 else 0, ROUND_DOWN)
                     if fname == "CEILING":
-                        sig = _num(args[1]) if len(args) > 1 else 1.0
-                        if sig == 0.0:
-                            return 0.0
-                        return float((Decimal(str(_num(args[0]))) / Decimal(str(sig))).to_integral_value(rounding=ROUND_CEILING) * Decimal(str(sig)))
+                        sig = _dec(args[1]) if len(args) > 1 else Decimal("1")
+                        if sig == 0:
+                            return Decimal("0")
+                        return (_dec(args[0]) / sig).to_integral_value(rounding=ROUND_CEILING) * sig
                     if fname == "FLOOR":
-                        sig = _num(args[1]) if len(args) > 1 else 1.0
-                        if sig == 0.0:
-                            return 0.0
-                        return float((Decimal(str(_num(args[0]))) / Decimal(str(sig))).to_integral_value(rounding=ROUND_FLOOR) * Decimal(str(sig)))
+                        sig = _dec(args[1]) if len(args) > 1 else Decimal("1")
+                        if sig == 0:
+                            return Decimal("0")
+                        return (_dec(args[0]) / sig).to_integral_value(rounding=ROUND_FLOOR) * sig
                     if fname == "INT":
                         import math
                         return float(math.floor(_num(args[0])))
                     if fname == "TRUNC":
                         return _excel_round(_num(args[0]), _num(args[1]) if len(args) > 1 else 0, ROUND_DOWN)
                     if fname == "ABS":
-                        return abs(_num(args[0]))
+                        return abs(_dec(args[0]))
                     if fname == "MOD":
                         return _num(args[0]) % _num(args[1])
                     if fname == "POWER":
@@ -969,7 +985,7 @@ def _open_calculate_excel_rates(excel_path, sheet_name, chargeable_wt, origin="P
                         crit = args[1]
                         s_grid = args[2][1] if len(args) > 2 and isinstance(args[2], tuple) else r_grid
                         op_m = re.match(r"^(<=|>=|<>|<|>|=)(.*)$", str(crit).strip()) if isinstance(crit, str) else None
-                        total = 0.0
+                        total = Decimal("0")
                         for ri, r_arr in enumerate(r_grid):
                             for ci, cv in enumerate(r_arr):
                                 matched = False
@@ -987,7 +1003,7 @@ def _open_calculate_excel_rates(excel_path, sheet_name, chargeable_wt, origin="P
                                 if matched and ri < len(s_grid) and ci < len(s_grid[ri]):
                                     sv = s_grid[ri][ci]
                                     if _is_num(sv):
-                                        total += _num(sv)
+                                        total += _dec(sv)
                         return total
                     if fname == "VLOOKUP":
                         key = args[0]
@@ -1140,7 +1156,16 @@ def _open_calculate_excel_rates(excel_path, sheet_name, chargeable_wt, origin="P
 
 
 def _open_fmt_amt(val):
+    try:def _open_fmt_amt(val):
+    from decimal import Decimal, ROUND_HALF_UP
     try:
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            d = Decimal(f"{float(val):.15g}")
+        else:
+            d = Decimal(re.sub(r"[,$\s]", "", str(val).strip()))
+        return f"{d.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP):.2f}"
+    except Exception:
+        return "" if val is None else str(val).strip()
         return f"{float(str(val).replace(',', '').strip()):.2f}"
     except Exception:
         return "" if val is None else str(val).strip()
