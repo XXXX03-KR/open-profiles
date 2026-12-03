@@ -2728,6 +2728,23 @@ def _run_apple_open_profile(ctx: _OpenContext):
 
                     expected_fcfad = excel_calc["FCF_AS"] if service_code == "AS" else excel_calc["FCF_AD"]
                     expected_fcfoad = excel_calc.get("FCFOAD") if not is_bkk else None
+                    # PVG + MAGNERV: FCFOAD 기대값 = (Excel F{row}(FSCRV) + MAGNERV(I/J 중 UFS 값과 일치(PASS)한 값)) * H3(기준 환율)
+                    if is_pvg and has_magnerv_initial and expected_fcfoad is not None and "MAGNERV" in post_map:
+                        try:
+                            from decimal import Decimal as _D, ROUND_HALF_UP as _RHU
+                            _mag_w = post_map["MAGNERV"]["wb_amt"]
+                            _mag_pass = None
+                            for _mc in (excel_calc["MAG1"], excel_calc["MAG2"]):
+                                if ctx.is_amount_equal(_mag_w, _mc):
+                                    _mag_pass = _mc
+                                    break
+                            _br = excel_calc.get("BASE_RATE")
+                            if _mag_pass is not None and _br is not None:
+                                _calc = (_D(f"{float(excel_calc['FSC']):.15g}") + _D(f"{float(_mag_pass):.15g}")) * _D(str(_br))
+                                expected_fcfoad = float(_calc.quantize(_D("0.01"), rounding=_RHU))
+                                ctx.log(f"[INFO] {target_hawb_no}: PVG+MAGNERV FCFOAD expected = ({excel_calc['FSC_CELL']} {excel_calc['FSC']} + MAGNERV {_mag_pass}) x H3 {_br} = {expected_fcfoad}")
+                        except Exception as _fo_ex:
+                            ctx.log(f"[WARN] {target_hawb_no}: PVG+MAGNERV FCFOAD expected calc failed ({_fo_ex}) - using Excel FCFOAD cell")
 
                     # UFS value != Excel value 인 FCFAD/FCFOAD: costCER(환율)을 Excel H3 기준 환율로 수정 후 재검증
                     for _fcf_code, _fcf_exp in (("FCFAD", expected_fcfad), ("FCFOAD", expected_fcfoad)):
