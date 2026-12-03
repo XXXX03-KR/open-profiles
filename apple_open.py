@@ -2740,8 +2740,10 @@ def _run_apple_open_profile(ctx: _OpenContext):
                                     break
                             _br = excel_calc.get("BASE_RATE")
                             if _mag_pass is not None and _br is not None:
-                                _calc = (_D(f"{float(excel_calc['FSC']):.15g}") + _D(f"{float(_mag_pass):.15g}")) * _D(str(_br))
-                                expected_fcfoad = float(_calc.quantize(_D("0.01"), rounding=_RHU))
+                                # Excel 방식: ROUND(ROUND(F+MAG,2)*ROUND(H3,2),0) - FCFOAD는 소수점 없이 정수로 취급
+                                _sum2 = (_D(f"{float(excel_calc['FSC']):.15g}") + _D(f"{float(_mag_pass):.15g}")).quantize(_D("0.01"), rounding=_RHU)
+                                _br2 = _D(str(_br)).quantize(_D("0.01"), rounding=_RHU)
+                                expected_fcfoad = float((_sum2 * _br2).quantize(_D("1"), rounding=_RHU))
                                 ctx.log(f"[INFO] {target_hawb_no}: PVG+MAGNERV FCFOAD expected = ({excel_calc['FSC_CELL']} {excel_calc['FSC']} + MAGNERV {_mag_pass}) x H3 {_br} = {expected_fcfoad}")
                         except Exception as _fo_ex:
                             ctx.log(f"[WARN] {target_hawb_no}: PVG+MAGNERV FCFOAD expected calc failed ({_fo_ex}) - using Excel FCFOAD cell")
