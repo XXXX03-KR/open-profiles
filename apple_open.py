@@ -258,6 +258,43 @@ def _open_find_matching_excel_sheet(excel_path, pup_month, pup_day, log_fn=None)
     return matches[0] if matches else None
 
 
+def _open_excel_extra_build(read_fn, origin_upper, row):
+    """FCFOAD 비교 셀(PVG: M{row} / HAN: K{row})과 기준 환율(H3)을 읽는다.
+    BKK는 FCFOAD가 없으므로 None. 읽기 실패 시 None (기존 검증에는 영향 없음)."""
+    from decimal import Decimal, ROUND_HALF_UP
+
+    def _read(addr):
+        try:
+            v = read_fn(addr)
+            if v is None or isinstance(v, bool):
+                return None
+            if isinstance(v, int) and -2146826288 <= v <= -2146826246:
+                return None
+            if isinstance(v, Decimal):
+                return v
+            if isinstance(v, (int, float)):
+                return Decimal(f"{float(v):.15g}")
+            s = re.sub(r"[,$\s]", "", str(v).strip())
+            if not s or s.startswith("#"):
+                return None
+            return Decimal(s)
+        except Exception:
+            return None
+
+    foad_cell = None
+    if origin_upper == "HAN":
+        foad_cell = f"K{row}"
+    elif origin_upper != "BKK":
+        foad_cell = f"M{row}"
+    base_rate = _read("H3")
+    foad = _read(foad_cell) if foad_cell else None
+    return {
+        "BASE_RATE": base_rate, "BASE_RATE_CELL": "H3",
+        "FCFOAD": float(foad.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)) if foad is not None else None,
+        "FCFOAD_CELL": foad_cell,
+    }
+
+
 def _open_calculate_excel_rates(excel_path, sheet_name, chargeable_wt, origin="PVG", log_fn=None):
     import openpyxl
     import gc
@@ -415,6 +452,7 @@ def _open_calculate_excel_rates(excel_path, sheet_name, chargeable_wt, origin="P
             "FRT_AS_CELL": f"D{row}", "FRT_AD_CELL": f"E{row}",
             "FSC_CELL": f"F{row}", "HAN_CELL": f"H{row}",
             "FCF_AS_CELL": fcf_as_cell, "FCF_AD_CELL": fcf_ad_cell,
+            **_open_excel_extra_build(lambda a: target_ws.Range(a).Value2, origin_upper, row),
         }
     except ImportError:
         if log_fn:
@@ -1130,6 +1168,21 @@ def _open_calculate_excel_rates(excel_path, sheet_name, chargeable_wt, origin="P
             fcf_ad_val = _to_float(_get_cell_value(sheet_name, row, 12), f"{get_column_letter(12)}{row}")
             fcf_as_cell, fcf_ad_cell = f"K{row}", f"L{row}"
 
+        _stale_before = set(stale)
+
+        def _rd_py(a):
+            return _get_cell_value(sheet_name, *_parse_coord(a))
+        try:
+            _extra = _open_excel_extra_build(_rd_py, origin_upper, row)
+        except Exception:
+            _extra = _open_excel_extra_build(lambda a: None, origin_upper, row)
+        _new_stale = set(stale) - _stale_before
+        if _new_stale:
+            # 추가로 읽은 셀(H3/FCFOAD)이 계산 불가였다면 기존 STALE 판정에는 영향을 주지 않고 해당 값만 사용하지 않음
+            for _k in _new_stale:
+                stale.pop(_k, None)
+            _extra = _open_excel_extra_build(lambda a: None, origin_upper, row)
+
         return {
             "SOURCE": "openpyxl", "BAD": bad, "STALE": stale, "origin": origin_upper, "row": row,
             "FRT_AS": d_val, "FRT_AD": e_val, "FSC": f_val, "HAN": h_val,
@@ -1137,6 +1190,7 @@ def _open_calculate_excel_rates(excel_path, sheet_name, chargeable_wt, origin="P
             "FRT_AS_CELL": f"D{row}", "FRT_AD_CELL": f"E{row}",
             "FSC_CELL": f"F{row}", "HAN_CELL": f"H{row}",
             "FCF_AS_CELL": fcf_as_cell, "FCF_AD_CELL": fcf_ad_cell,
+            **_extra,
         }
     except Exception as pyxl_err:
         if log_fn:
@@ -1153,6 +1207,126 @@ def _open_calculate_excel_rates(excel_path, sheet_name, chargeable_wt, origin="P
                 wb.close()
             except Exception:
                 pass
+
+
+def _open_fix_fcf_cost_rate(ctx, code, base_rate, expected_amt):
+    """FCFAD / FCFOAD 행의 expand 버튼을 눌러 costCER(환율)을 Excel 기준 환율(H3)로 수정하고 TAB.
+    로딩 종료 후 갱신된 charge dict를 반환한다. 반환: (charge_dict | None, modal_err | None).
+    수정이 불필요/불가능하면 (None, None) -> 호출측은 기존 불일치 처리를 그대로 수행."""
+    from decimal import Decimal
+    driver = ctx.driver
+
+    def _wait_loading(timeout=15):
+        time.sleep(0.5)
+        try:
+            WebDriverWait(driver, timeout).until_not(
+                EC.presence_of_element_located((By.CSS_SELECTOR, ".k-loading-mask, .k-loading-image"))
+            )
+        except Exception:
+            pass
+
+    def _find_charge():
+        for c in _open_parse_hawb_charges_grid(driver):
+            if c["code"] == code:
+                return c
+        return None
+
+    def _get_cer_input(row_el):
+        for det in row_el.find_elements(By.XPATH, "./following-sibling::tr[1][contains(@class, 'k-detail-row')]"):
+            for el in det.find_elements(By.CSS_SELECTOR, "input[name='costCER']"):
+                try:
+                    if el.is_displayed():
+                        return el
+                except Exception:
+                    continue
+        return None
+
+    def _read_rate(inp):
+        raw = (inp.get_attribute("value") or driver.execute_script("return arguments[0].value;", inp) or "").strip()
+        return Decimal(re.sub(r"[,\s]", "", raw))
+
+    try:
+        charge = _find_charge()
+        if charge is None:
+            ctx.log(f"[WARN] {code}: charge row not found for costCER fix")
+            return None, None
+        row_el = charge["row_element"]
+
+        inp = _get_cer_input(row_el)
+        if inp is None:
+            btns = row_el.find_elements(By.CSS_SELECTOR, "button[id^='btnExpandGrid_id']") \
+                or row_el.find_elements(By.CSS_SELECTOR, "button[title='expand']")
+            if not btns:
+                ctx.log(f"[WARN] {code}: expand button not found")
+                return None, None
+            try:
+                driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", btns[-1])
+            except Exception:
+                pass
+            try:
+                btns[-1].click()
+            except Exception:
+                driver.execute_script("arguments[0].click();", btns[-1])
+            _wait_loading()
+            t0 = time.time()
+            while inp is None and (time.time() - t0) < 8:
+                try:
+                    inp = _get_cer_input(_find_charge()["row_element"])
+                except Exception:
+                    inp = None
+                if inp is None:
+                    time.sleep(0.5)
+        if inp is None:
+            ctx.log(f"[WARN] {code}: costCER input not found after expand")
+            return None, None
+
+        cur_rate = _read_rate(inp)
+        if cur_rate == base_rate:
+            ctx.log(f"[INFO] {code}: costCER already equals Excel H3 ({cur_rate}) - no rate change")
+            return None, None
+
+        ctx.log(f"[INFO] {code}: costCER {cur_rate} -> Excel H3 {base_rate}")
+        rate_str = format(base_rate.normalize(), "f")
+        try:
+            driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", inp)
+        except Exception:
+            pass
+        try:
+            inp.click()
+        except Exception:
+            driver.execute_script("arguments[0].click();", inp)
+        time.sleep(0.2)
+        inp.send_keys(Keys.CONTROL, "a")
+        inp.send_keys(Keys.BACKSPACE)
+        time.sleep(0.1)
+        for ch in rate_str:
+            inp.send_keys(ch)
+            time.sleep(0.05)
+        inp.send_keys(Keys.TAB)
+        _wait_loading()
+
+        modal_err = ctx.handle_unexpected_error_modal()
+        if modal_err:
+            return None, modal_err
+
+        new_charge = None
+        t0 = time.time()
+        while (time.time() - t0) < 10:
+            new_charge = _find_charge()
+            if new_charge is not None and ctx.is_amount_equal(new_charge["wb_amt"], expected_amt):
+                break
+            time.sleep(1)
+
+        try:
+            _chk = _get_cer_input(new_charge["row_element"]) if new_charge else None
+            if _chk is not None:
+                ctx.log(f"[INFO] {code}: costCER applied -> {_read_rate(_chk)}")
+        except Exception:
+            pass
+        return new_charge, None
+    except Exception as fix_ex:
+        ctx.log(f"[WARN] {code}: costCER fix failed ({fix_ex})")
+        return None, None
 
 
 def _open_fmt_amt(val):
@@ -2553,6 +2727,21 @@ def _run_apple_open_profile(ctx: _OpenContext):
                         ctx.add_irr({"pup_date": pup_date_text, "origin": current_origin, "mawb": target_mawb_no, "hawb": target_hawb_no, "desc": err_msg, "corr": "", "open_date": datetime.now().strftime("%m-%d %H:%M")})
 
                     expected_fcfad = excel_calc["FCF_AS"] if service_code == "AS" else excel_calc["FCF_AD"]
+                    expected_fcfoad = excel_calc.get("FCFOAD") if not is_bkk else None
+
+                    # UFS value != Excel value 인 FCFAD/FCFOAD: costCER(환율)을 Excel H3 기준 환율로 수정 후 재검증
+                    for _fcf_code, _fcf_exp in (("FCFAD", expected_fcfad), ("FCFOAD", expected_fcfoad)):
+                        if _fcf_code in post_map and _fcf_exp is not None and not ctx.is_amount_equal(post_map[_fcf_code]["wb_amt"], _fcf_exp):
+                            _base_rate = excel_calc.get("BASE_RATE")
+                            if _base_rate is None:
+                                ctx.log(f"[WARN] {target_hawb_no}: Excel {excel_calc.get('BASE_RATE_CELL', 'H3')} base rate unreadable - {_fcf_code} rate fix skipped")
+                                continue
+                            _fixed_charge, _fix_modal_err = _open_fix_fcf_cost_rate(ctx, _fcf_code, _base_rate, _fcf_exp)
+                            if _fix_modal_err:
+                                post_mismatches.append(f"{_fcf_code} rate fix error: {_fix_modal_err}")
+                                ctx.add_irr({"pup_date": pup_date_text, "origin": current_origin, "mawb": target_mawb_no, "hawb": target_hawb_no, "desc": _fix_modal_err, "corr": "", "open_date": datetime.now().strftime("%m-%d %H:%M")})
+                            elif _fixed_charge is not None:
+                                post_map[_fcf_code] = _fixed_charge
                     if "FCFAD" in post_map:
                         fcf_data = post_map["FCFAD"]
                         wb_val, inv_val = fcf_data["wb_amt"], fcf_data["inv_amt"]
@@ -2566,6 +2755,10 @@ def _run_apple_open_profile(ctx: _OpenContext):
                     else:
                         post_mismatches.append("FCFAD missing")
                         ctx.add_irr({"pup_date": pup_date_text, "origin": current_origin, "mawb": target_mawb_no, "hawb": target_hawb_no, "desc": "FCFAD charge code was not generated after save", "corr": "", "open_date": datetime.now().strftime("%m-%d %H:%M")})
+
+                    if "FCFOAD" in post_map and expected_fcfoad is not None and not ctx.is_amount_equal(post_map["FCFOAD"]["wb_amt"], expected_fcfoad):
+                        post_mismatches.append("FCFOAD mismatch")
+                        ctx.add_irr({"pup_date": pup_date_text, "origin": current_origin, "mawb": target_mawb_no, "hawb": target_hawb_no, "desc": f"FCFOAD ${_open_fmt_amt(post_map['FCFOAD']['wb_amt'])}", "corr": f"FCFOAD ${_open_fmt_amt(expected_fcfoad)}", "open_date": datetime.now().strftime("%m-%d %H:%M")})
 
                     if "HANDRV" in post_map and not ctx.is_amount_equal(post_map["HANDRV"]["wb_amt"], expected_handrv):
                         post_mismatches.append("HANDRV final mismatch")
