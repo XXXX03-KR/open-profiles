@@ -1329,6 +1329,70 @@ def _open_fix_fcf_cost_rate(ctx, code, base_rate, expected_amt):
         return None, None
 
 
+def _open_is_status_changed_error(err_text):
+    """'The status on transaction ... has changed since your last retrieval. You must refresh the transaction ...' 판별."""
+    if not err_text:
+        return False
+    t = " ".join(str(err_text).split()).lower()
+    return "has changed since your last retrieval" in t or "must refresh the transaction" in t
+
+
+def _open_hawb_status_retry(ctx, err_text, hawb_no, hawb_item, hawb_list, list_pos, retry_done, hawb_window, mawb_window):
+    """status-changed 오류 시: HAWB 탭을 닫고 MAWB 탭으로 복귀 후, 같은 HAWB를 다음 순서로 재삽입하여
+    Shift+클릭으로 HAWB를 다시 여는 로직부터 재시도 (HAWB당 1회). 재시도를 예약하면 True."""
+    if not _open_is_status_changed_error(err_text) or hawb_no in retry_done:
+        return False
+    retry_done.add(hawb_no)
+    ctx.log(f"[RETRY] HAWB {hawb_no}: transaction status changed -> close HAWB tab and reopen (retry 1/1)")
+    driver = ctx.driver
+    try:
+        if hawb_window and hawb_window in driver.window_handles:
+            driver.switch_to.window(hawb_window)
+            driver.close()
+    except Exception:
+        pass
+    try:
+        driver.switch_to.window(mawb_window)
+    except Exception:
+        pass
+    time.sleep(2)
+    hawb_list.insert(list_pos, hawb_item)
+    return True
+
+
+def _open_retry_handrv_usd(ctx):
+    """HANDRV Invoice Currency 'USD' 입력 + TAB 재시도. 갱신된 charge 목록을 반환 (실패 시 None)."""
+    driver = ctx.driver
+    try:
+        row_el = None
+        for c in _open_parse_hawb_charges_grid(driver):
+            if c["code"] == "HANDRV":
+                row_el = c["row_element"]
+                break
+        if row_el is None:
+            return None
+        curr_wrap = row_el.find_element(By.CSS_SELECTOR, "select[name='invoiceCurr'] ~ span.k-select, td:nth-child(10) span.k-dropdown-wrap")
+        try: curr_wrap.click()
+        except Exception: driver.execute_script("arguments[0].click();", curr_wrap)
+        time.sleep(0.3)
+        act_el = driver.switch_to.active_element
+        for char in "USD":
+            act_el.send_keys(char)
+            time.sleep(0.1)
+        time.sleep(0.3)
+        act_el.send_keys(Keys.TAB)
+        time.sleep(1)
+        time.sleep(2)
+        try:
+            WebDriverWait(driver, 10).until_not(EC.presence_of_element_located((By.CSS_SELECTOR, ".k-loading-mask, .k-loading-image")))
+        except Exception:
+            pass
+        return _open_parse_hawb_charges_grid(driver)
+    except Exception as e:
+        ctx.log(f"[WARN] HANDRV USD retry failed ({e})")
+        return None
+
+
 def _open_fmt_amt(val):
     from decimal import Decimal, ROUND_HALF_UP
     try:
@@ -2131,6 +2195,7 @@ def _run_apple_open_profile(ctx: _OpenContext):
 
             ctx.log(f"[INFO] [6/6] APPLE HAWBs: {len(apple_hawbs)}")
 
+            hawb_status_retry_done = set()
             for h_index, target_hawb in enumerate(apple_hawbs, start=1):
                 if ctx.stop_requested():
                     break
@@ -2611,6 +2676,14 @@ def _run_apple_open_profile(ctx: _OpenContext):
                     if "HANDRV" in charges_map:
                         h_data = charges_map["HANDRV"]
                         wb_val, inv_val = h_data["wb_amt"], h_data["inv_amt"]
+                        if not ctx.is_amount_equal(wb_val, inv_val):
+                            ctx.log(f"[RETRY] HANDRV Waybill Amt ({wb_val}) != Invoice Amt ({inv_val}) -> retry USD input (1/1)")
+                            _usd_retry_charges = _open_retry_handrv_usd(ctx)
+                            if _usd_retry_charges is not None:
+                                charges_map = {c["code"]: c for c in _usd_retry_charges}
+                                if "HANDRV" in charges_map:
+                                    h_data = charges_map["HANDRV"]
+                                    wb_val, inv_val = h_data["wb_amt"], h_data["inv_amt"]
                         if h_data["terms"] != "Prepaid":
                             err_msg = f"HANDRV Terms mismatch (Current: '{h_data['terms']}', Expected: 'Prepaid')"
                             handrv_mismatches.append(err_msg)
@@ -2647,6 +2720,8 @@ def _run_apple_open_profile(ctx: _OpenContext):
 
                     time.sleep(3)
                     unexpected_err = ctx.handle_unexpected_error_modal()
+                    if unexpected_err and _open_hawb_status_retry(ctx, unexpected_err, target_hawb_no, target_hawb, apple_hawbs, h_index, hawb_status_retry_done, hawb_window, mawb_window):
+                        continue
                     if unexpected_err:
                         ctx.add_irr({"pup_date": pup_date_text, "origin": current_origin, "mawb": target_mawb_no, "hawb": target_hawb_no, "desc": unexpected_err, "corr": "", "open_date": datetime.now().strftime("%m-%d %H:%M")})
                         try:
@@ -2694,6 +2769,8 @@ def _run_apple_open_profile(ctx: _OpenContext):
                             pass
                         time.sleep(1.5)
 
+                    if save_modal_error and _open_hawb_status_retry(ctx, save_modal_error, target_hawb_no, target_hawb, apple_hawbs, h_index, hawb_status_retry_done, hawb_window, mawb_window):
+                        continue
                     if save_modal_error:
                         ctx.add_irr({"pup_date": pup_date_text, "origin": current_origin, "mawb": target_mawb_no, "hawb": target_hawb_no, "desc": save_modal_error, "corr": "", "open_date": datetime.now().strftime("%m-%d %H:%M")})
                         try:
@@ -2869,6 +2946,8 @@ def _run_apple_open_profile(ctx: _OpenContext):
 
                     time.sleep(3)
                     unexpected_err = ctx.handle_unexpected_error_modal()
+                    if unexpected_err and _open_hawb_status_retry(ctx, unexpected_err, target_hawb_no, target_hawb, apple_hawbs, h_index, hawb_status_retry_done, hawb_window, mawb_window):
+                        continue
                     if unexpected_err:
                         ctx.add_irr({"pup_date": pup_date_text, "origin": current_origin, "mawb": target_mawb_no, "hawb": target_hawb_no, "desc": unexpected_err, "corr": "", "open_date": datetime.now().strftime("%m-%d %H:%M")})
                         try:
@@ -2945,6 +3024,8 @@ def _run_apple_open_profile(ctx: _OpenContext):
                             break
                         time.sleep(1.5)
 
+                    if invoice_modal_error and _open_hawb_status_retry(ctx, invoice_modal_error, target_hawb_no, target_hawb, apple_hawbs, h_index, hawb_status_retry_done, hawb_window, mawb_window):
+                        continue
                     if invoice_modal_error:
                         ctx.add_irr({"pup_date": pup_date_text, "origin": current_origin, "mawb": target_mawb_no, "hawb": target_hawb_no, "desc": invoice_modal_error, "corr": "", "open_date": datetime.now().strftime("%m-%d %H:%M")})
                         try:
@@ -2982,6 +3063,9 @@ def _run_apple_open_profile(ctx: _OpenContext):
                 except Exception as h_ex:
                     modal_err = ctx.handle_unexpected_error_modal()
                     err_desc = modal_err if modal_err else f"Exception: {h_ex}"
+                    if _open_hawb_status_retry(ctx, err_desc, target_hawb_no, target_hawb, apple_hawbs, h_index,
+                                               hawb_status_retry_done, hawb_window, mawb_window):
+                        continue
                     ctx.log(f"[ERROR] HAWB {target_hawb_no}: exception {err_desc}")
                     ctx.add_irr({
                         "pup_date": ctx.active_context.get("pup_date", ""),
