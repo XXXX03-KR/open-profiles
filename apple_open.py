@@ -2887,6 +2887,13 @@ def _run_apple_open_profile(ctx: _OpenContext):
                     except Exception:
                         pass
 
+                    # New 클릭 전에 이미 있던 인보이스 번호 (생성 확인에서 제외)
+                    existing_inv_nos = set()
+                    for a_el in driver.find_elements(By.CSS_SELECTOR, "tr.k-master-row a[href*='invoicing']"):
+                        old_no = (a_el.text or driver.execute_script("return arguments[0].textContent;", a_el) or "").strip()
+                        if old_no:
+                            existing_inv_nos.add(old_no)
+
                     new_btn_xpaths = [
                         "//button[@aria-label='New dropdownbutton']",
                         "//button[contains(@class, 'k-button') and contains(., 'New') and .//span[contains(@class, 'k-i-plus')]]",
@@ -2919,7 +2926,7 @@ def _run_apple_open_profile(ctx: _OpenContext):
                         for mxpath in menu_xpaths:
                             try:
                                 for it in driver.find_elements(By.XPATH, mxpath):
-                                    if it.is_displayed() or it.is_enabled():
+                                    if it.is_displayed():
                                         driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", it)
                                         time.sleep(0.2)
                                         try: it.click()
@@ -3015,7 +3022,7 @@ def _run_apple_open_profile(ctx: _OpenContext):
                                 if date_els:
                                     inv_date_val = (date_els[0].get_attribute("value") or driver.execute_script("return arguments[0].value;", date_els[0]) or "").strip()
 
-                                if status_val.upper() == "OPEN" and imp_exp_val.upper() == "IMPORT" and inv_date_val in today_candidates:
+                                if status_val.upper() == "OPEN" and imp_exp_val.upper() == "IMPORT" and inv_date_val in today_candidates and inv_no_val not in existing_inv_nos and all(m["no"] != inv_no_val for m in matched_invoices):
                                     matched_invoices.append({"no": inv_no_val, "status": status_val, "imp_exp": imp_exp_val, "date": inv_date_val})
                             except Exception:
                                 continue
